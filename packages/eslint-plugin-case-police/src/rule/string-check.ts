@@ -2,7 +2,7 @@ import type { TSESTree } from '@typescript-eslint/utils'
 import type { RuleListener } from '@typescript-eslint/utils/ts-eslint'
 import type { RuleOption } from '../types'
 import { extname, join } from 'node:path'
-import { replaceCore } from 'case-police'
+import { buildRegex, replaceCore } from 'case-police'
 import { createSyncFn } from 'synckit'
 import { distDir } from '../dirs'
 import { createEslintRule } from '../utils'
@@ -11,6 +11,26 @@ export const RULE_NAME = 'string-check'
 export type MessageIds = 'CasePoliceError'
 
 const loadDict = createSyncFn<(options: RuleOption) => Promise<Record<string, string>>>(join(distDir, 'worker-load.cjs'))
+
+const MAX_CACHE_SIZE = 10
+const dictionaryCache = new Map<string, { dict: Record<string, string>, regex?: RegExp }>()
+
+function getDictionary(options: RuleOption) {
+  const key = JSON.stringify([options.noDefault, options.presets, options.dict])
+  let entry = dictionaryCache.get(key)
+  if (!entry) {
+    entry = { dict: loadDict(options) }
+
+    // Map iterates in insertion order, so cache hits keep their place.
+    if (dictionaryCache.size >= MAX_CACHE_SIZE) {
+      const oldest = dictionaryCache.keys().next().value
+      if (oldest !== undefined)
+        dictionaryCache.delete(oldest)
+    }
+    dictionaryCache.set(key, entry)
+  }
+  return entry
+}
 
 const defaultOptions = {
   noDefault: false,
@@ -65,7 +85,7 @@ export default createEslintRule<[RuleOption], MessageIds>({
       ...defaultOptions,
       ...context.options[0],
     }
-    const dict = loadDict(options)
+    const entry = getDictionary(options)
     const code = context.sourceCode.text
     const extension = extname(context.filename)
     const isMarkdown = extension === '.md' || extension === '.mdx'
@@ -76,9 +96,10 @@ export default createEslintRule<[RuleOption], MessageIds>({
       const originalStr = code.slice(start, end)
       const outputs: { from: string, to: string, index: number }[] = []
 
-      replaceCore(originalStr, dict, options.ignore, (_, index, from, to) => {
+      entry.regex ??= buildRegex(entry.dict)
+      replaceCore(originalStr, entry.dict, options.ignore, (_, index, from, to) => {
         outputs.push({ index, from, to })
-      })
+      }, entry.regex)
 
       for (const { from, to, index } of outputs) {
         const loc = {
